@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Local daily report assistant",
+    "description": "Connects DeepSeek Harness to the Local Daily Report Assistant (Win32 window/AFK tracking + local D:\\indra-ocr-tool in-memory OCR). Adds four tools (daily_report_status, daily_report_timeline, daily_report_generate, daily_report_launch) so agents can inspect today's focus KPIs and work timeline, generate daily/weekly/monthly reports with templates, export Markdown to a fixed folder, or open the desktop window. All data stays local; disabling the plugin removes the tools without deleting local records.",
+    "detail": "docs/DETAIL.md"
+  }
+}

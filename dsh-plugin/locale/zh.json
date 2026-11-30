@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "本地日报助手",
+    "description": "将本地日报自动汇总软件（Win32 窗口/空闲追踪 + 本地 D:\\indra-ocr-tool 内存识字）接入 DeepSeek Harness。提供 4 个工具（daily_report_status、daily_report_timeline、daily_report_generate、daily_report_launch），可在对话中直接查询今日专注数据与记忆时间线、按模板一键生成日/周/月报并导出到固定目录，或唤起桌面主界面。数据仅存本机；关闭插件仅卸载工具，不会删除本地数据库。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

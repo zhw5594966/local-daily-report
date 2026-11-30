@@ -1,0 +1,7 @@
+- insert:
+    - id: daily-report-assistant
+      name: '@local/daily-report-assistant'
+      config:
+        serverUrl: 'http://127.0.0.1:18765'
+        appDir: 'E:\AI\本地日报软件'
+        autoStartBackend: true

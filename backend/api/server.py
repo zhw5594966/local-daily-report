@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -39,8 +40,8 @@ def set_windows_autostart(enabled: bool) -> dict[str, Any]:
     import winreg
 
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    bat_path = project_root() / "启动日报助手.bat"
-    cmd = f'"{bat_path}" --minimized'
+    launcher = Path(sys.executable) if getattr(sys, "frozen", False) else project_root() / "启动日报助手.bat"
+    cmd = f'"{launcher}" --minimized'
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:

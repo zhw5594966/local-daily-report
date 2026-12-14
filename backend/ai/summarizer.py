@@ -339,19 +339,48 @@ def stream_timeline_chat(
         context_lines.append(f"[{t1}-{t2}][{s['category']}][{s['primary_app']}] {s['summary']}")
 
     profile = resolve_llm_profile(repo, purpose="report")
+
+    # Recall cross-day long-term memories (Memmy hybrid FTS5 + TF-IDF + RRF + MMR)
+    recalled_memories: list[dict[str, Any]] = []
+    try:
+        mem_cfg = repo.get_setting("memory", {}) or {}
+        if mem_cfg.get("enabled", True) and mem_cfg.get("inject_into_chat", True):
+            from backend.memory.store import MemoryStore
+
+            max_k = int(mem_cfg.get("max_recall_items", 8))
+            recalled_memories = MemoryStore(repo).recall(question, limit=max(3, min(12, max_k)))
+    except Exception:
+        recalled_memories = []
+
+    memory_lines = [
+        f"- [{m['layer']}][{m['source']}][{m['date_key']}] {m['title']}：{m['summary']}"
+        for m in recalled_memories
+    ]
+
     if not is_profile_usable(profile):
-        yield (
+        out = (
             f"当前尚未配置自定义大模型，以下为你检索 {date_key} 的原始匹配记录（共 {len(segments)} 条）：\n\n"
             + ("\n".join(f"- {ln}" for ln in context_lines[:10]) or "当天暂无记录。")
-            + "\n\n请在左侧「模型与设置」中配置 API Key 或本地 Ollama 模型以启用完整 AI 对话。"
         )
+        if memory_lines:
+            out += "\n\n### 召回的跨日长期记忆\n" + "\n".join(memory_lines[:6])
+        out += "\n\n请在左侧「模型与设置」中配置 API Key 或本地 Ollama 模型以启用完整 AI 对话。"
+        yield out
         return
 
     system_msg = (
         f"你是用户的本地工作记忆助手。下面是用户在 {date_key} 的全部桌面工作记录"
         f"（专注时长 {timeline['focus_hours']} 小时，活跃时段 {timeline['active_span']}）：\n"
         + ("\n".join(context_lines) if context_lines else "（当天暂无活动记录）")
-        + "\n\n请严格基于以上记录回答用户提问，引用具体时间段与应用；如果记录中没有相关事实，请如实说明。"
+    )
+    if memory_lines:
+        system_msg += (
+            "\n\n【跨日长期记忆召回（含用户偏好、项目世界模型、历史经验与本地 Agent 对话轨迹）】\n"
+            + "\n".join(memory_lines)
+        )
+    system_msg += (
+        "\n\n请严格基于以上当天记录与长期记忆回答用户提问，引用具体时间段、应用或记忆来源；"
+        "如果记录中没有相关事实，请如实说明。"
     )
     messages: list[dict[str, str]] = [{"role": "system", "content": repo.redact_text(system_msg)}]
     for turn in (history or [])[-8:]:

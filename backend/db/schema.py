@@ -169,6 +169,118 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value_json TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    layer TEXT NOT NULL CHECK (layer IN ('L1', 'L2', 'L3', 'UserMemory', 'Skill')),
+    kind TEXT NOT NULL DEFAULT 'trace',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'deleted')),
+    source TEXT NOT NULL DEFAULT 'manual',
+    project_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    content_hash TEXT NOT NULL DEFAULT '',
+    importance REAL NOT NULL DEFAULT 0.5,
+    evidence_quote TEXT NOT NULL DEFAULT '',
+    date_key TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_layer_status_updated
+    ON memories(layer, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_date_layer
+    ON memories(date_key, layer, status);
+CREATE INDEX IF NOT EXISTS idx_memories_source_ref
+    ON memories(source, source_ref);
+CREATE INDEX IF NOT EXISTS idx_memories_content_hash
+    ON memories(content_hash, layer);
+CREATE INDEX IF NOT EXISTS idx_memories_project
+    ON memories(project_name, layer, status);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    memory_id UNINDEXED,
+    title,
+    summary,
+    content,
+    tags_text,
+    project_name,
+    search_tokens,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS memory_source_checkpoints (
+    source_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    mtime REAL NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    cursor_offset INTEGER NOT NULL DEFAULT 0,
+    items_ingested INTEGER NOT NULL DEFAULT 0,
+    last_scanned_at REAL NOT NULL,
+    PRIMARY KEY (source_id, file_path)
+);
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_memory_id TEXT NOT NULL,
+    to_memory_id TEXT NOT NULL,
+    relation TEXT NOT NULL DEFAULT 'derived_from',
+    strength REAL NOT NULL DEFAULT 1.0,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_relations_from
+    ON memory_relations(from_memory_id);
+CREATE INDEX IF NOT EXISTS idx_memory_relations_to
+    ON memory_relations(to_memory_id);
+
+-- ---------------------------------------------------------------------------
+-- Deep retrieval layer: full raw source text chunks (untruncated) + vectors.
+-- memories.content stays compact (scanner-truncated); this table keeps the full
+-- original conversation text sliced into overlapping chunks so that a hit on a
+-- compact memory can be expanded and searched at paragraph granularity.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS memory_chunks (
+    id TEXT PRIMARY KEY,
+    memory_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_ref TEXT NOT NULL DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT '',
+    chunk_index INTEGER NOT NULL DEFAULT 0,
+    char_start INTEGER NOT NULL DEFAULT 0,
+    char_end INTEGER NOT NULL DEFAULT 0,
+    chunk_text TEXT NOT NULL,
+    token_count INTEGER NOT NULL DEFAULT 0,
+    embedding_provider TEXT NOT NULL DEFAULT 'local_ngram_svd',
+    embedding_model TEXT NOT NULL DEFAULT '',
+    embedding_dim INTEGER NOT NULL DEFAULT 0,
+    embedding_json TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_memory
+    ON memory_chunks(memory_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_source_ref
+    ON memory_chunks(source, source_ref);
+
+-- Vocabulary + IDF state for the local n-gram SVD embedding model, so vectors
+-- stay reproducible across process restarts and incremental ingestion.
+CREATE TABLE IF NOT EXISTS memory_embed_model (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'local_ngram_svd',
+    model TEXT NOT NULL DEFAULT '',
+    dim INTEGER NOT NULL DEFAULT 0,
+    vocab_json TEXT NOT NULL DEFAULT '{}',
+    idf_json TEXT NOT NULL DEFAULT '{}',
+    projection_json TEXT NOT NULL DEFAULT '',
+    doc_count INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 

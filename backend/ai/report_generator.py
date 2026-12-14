@@ -56,6 +56,7 @@ def _build_material_bundle(
     end_date: str,
     include_todos: bool,
     profile: dict[str, Any] | None,
+    include_memories: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Prepare structured activity context; uses Map-Reduce daily compression for long ranges."""
     segments = repo.list_segments_in_range(start_ts, end_ts)
@@ -94,6 +95,36 @@ def _build_material_bundle(
                 lines.append(f"- {t1}-{t2} [{s['category']}][{s['primary_app']}] {s['summary']}")
             compressed_days.append(f"### {dkey}\n" + "\n".join(lines))
 
+    # Memmy layered memory enrichment: in-range Agent/Note L1 traces + relevant L2/L3/UserMemory context
+    period_agent_memories: list[dict[str, Any]] = []
+    long_term_memories: list[dict[str, Any]] = []
+    mem_cfg = repo.get_setting("memory", {}) or {}
+    if include_memories and mem_cfg.get("enabled", True) and mem_cfg.get("inject_into_reports", True):
+        try:
+            from backend.memory.store import MemoryStore
+
+            mstore = MemoryStore(repo)
+            in_range = mstore.list_memories_in_date_range(start_date, end_date, layers=("L1",), limit=60)
+            # Exclude duplicate desktop_ocr observations already represented in activity_segments
+            period_agent_memories = [m for m in in_range if m.get("source") != "desktop_ocr"][:25]
+
+            seed_terms = [a["name"] for a in analytics["apps"][:5]]
+            for s in segments[:12]:
+                seed_terms.extend(s.get("keywords") or [])
+            for m in period_agent_memories[:8]:
+                if m.get("project_name"):
+                    seed_terms.append(m["project_name"])
+            recall_q = " ".join(dict.fromkeys(str(t) for t in seed_terms if t))[:220]
+            max_k = int(mem_cfg.get("max_recall_items", 8))
+            long_term_memories = mstore.recall(
+                recall_q,
+                layers=["UserMemory", "L3", "L2", "Skill"],
+                limit=max(4, min(10, max_k)),
+            )
+        except Exception:
+            period_agent_memories = []
+            long_term_memories = []
+
     app_summary = ", ".join(f"{a['name']}({a['hours']}h)" for a in analytics["apps"][:8]) or "暂无"
     todo_lines = [f"- [{t['priority']}] {t['title']}" for t in todos[:10]]
 
@@ -102,15 +133,34 @@ def _build_material_bundle(
         f"统计概览：活跃时长 {analytics['kpis']['active_hours']} 小时，"
         f"空闲 {analytics['kpis']['idle_hours']} 小时，"
         f"最长连续专注 {analytics['kpis']['longest_focus_minutes']} 分钟，"
-        f"记录活动 {len(segments)} 段。\n"
+        f"记录活动 {len(segments)} 段，关联 AI/笔记轨迹 {len(period_agent_memories)} 条。\n"
         f"主要使用应用：{app_summary}\n\n"
         f"## 活动时间线记录\n"
         + ("\n\n".join(compressed_days) if compressed_days else "（该时段暂无自动活动记录）")
     )
+    if period_agent_memories:
+        am_lines = [
+            f"- [{m['date_key']}][{m['source']}][{m['project_name'] or '常规'}] {m['title']}：{m['summary']}"
+            for m in period_agent_memories
+        ]
+        material += "\n\n## 本周期本地 AI 助手对话与笔记轨迹（来自长期记忆库）\n" + "\n".join(am_lines)
+    if long_term_memories:
+        lt_lines = [
+            f"- [{m['layer']}][{m['project_name'] or '通用'}] {m['title']}：{m['summary']}"
+            for m in long_term_memories
+        ]
+        material += "\n\n## 相关长期背景记忆（项目模型 / 经验规范 / 个人偏好，供上下文参考）\n" + "\n".join(lt_lines)
     if todo_lines:
         material += "\n\n## 当前未完成待办（可酌情纳入下一步计划）\n" + "\n".join(todo_lines)
 
-    return repo.redact_text(material), {"segment_count": len(segments), "analytics": analytics, "todos": todos, "by_day": by_day}
+    return repo.redact_text(material), {
+        "segment_count": len(segments),
+        "analytics": analytics,
+        "todos": todos,
+        "by_day": by_day,
+        "agent_memories": period_agent_memories,
+        "long_term_memories": long_term_memories,
+    }
 
 
 def _build_offline_fallback_report(
@@ -151,6 +201,12 @@ def _build_offline_fallback_report(
     else:
         lines.append("- 该时间范围内暂无记录，请确认后台采集已开启或手动补充活动记录。")
 
+    agent_mems = meta.get("agent_memories") or []
+    if agent_mems:
+        lines.extend(["", "## 关联 AI 助手与笔记记忆"])
+        for m in agent_mems[:12]:
+            lines.append(f"- **[{m['source']}]** {m['title']}：{m['summary']}")
+
     if todos:
         lines.extend(["", "## 三、待办与下一步计划"])
         for t in todos:
@@ -168,6 +224,7 @@ def stream_generate_report(
     custom_instruction: str = "",
     include_todos: bool = True,
     trigger_source: str = "manual",
+    include_memories: bool = True,
 ) -> Generator[dict[str, Any], None, None]:
     """Stream report chunks and persist the completed report into SQLite."""
     start_ts, end_ts, start_date, end_date = parse_range_timestamps(range_start, range_end)
@@ -186,7 +243,7 @@ def stream_generate_report(
     profile = resolve_llm_profile(repo, purpose="report")
 
     material, meta = _build_material_bundle(
-        repo, report_type, start_ts, end_ts, start_date, end_date, include_todos, profile
+        repo, report_type, start_ts, end_ts, start_date, end_date, include_todos, profile, include_memories=include_memories
     )
 
     label = REPORT_TYPE_LABELS.get(report_type, "日报")
@@ -215,9 +272,15 @@ def stream_generate_report(
             sys_prompt += f"\n【用户自定义指令】\n{merged_instr}\n"
         sys_prompt += "\n请直接输出高质量 Markdown 正文，不要编造记录中不存在的事项。"
 
+        report_profile = {
+            **profile,
+            "max_tokens": max(int(profile.get("max_tokens", 2048)), 8192),
+            "timeout_sec": max(int(profile.get("timeout_sec", 60)), 120),
+        }
+
         try:
             for piece in stream_chat_completion(
-                profile,
+                report_profile,
                 [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": material},
@@ -230,6 +293,14 @@ def stream_generate_report(
                 report_type, range_start, range_end, tpl["name"], meta
             )
             fallback = f"> ⚠️ 模型调用失败（{exc}），已自动切换为本地结构化汇总：\n\n" + fallback
+            chunks = [fallback]
+            yield {"event": "chunk", "content": fallback}
+
+        if not "".join(chunks).strip():
+            fallback = _build_offline_fallback_report(
+                report_type, range_start, range_end, tpl["name"], meta
+            )
+            fallback = "> ⚠️ 模型未返回有效正文，已自动切换为本地结构化汇总：\n\n" + fallback
             chunks = [fallback]
             yield {"event": "chunk", "content": fallback}
     else:
@@ -263,6 +334,7 @@ def generate_report_sync(
     custom_instruction: str = "",
     include_todos: bool = True,
     trigger_source: str = "manual",
+    include_memories: bool = True,
 ) -> dict[str, Any]:
     saved: dict[str, Any] | None = None
     for evt in stream_generate_report(
@@ -274,6 +346,7 @@ def generate_report_sync(
         custom_instruction,
         include_todos,
         trigger_source,
+        include_memories=include_memories,
     ):
         if evt.get("event") == "done":
             saved = evt["report"]

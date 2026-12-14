@@ -15,7 +15,7 @@ export const PrivacyPage: React.FC = () => {
   const [ruleType, setRuleType] = useState<PrivacyRule['rule_type']>('app_blacklist');
   const [pattern, setPattern] = useState('');
   const [replacement, setReplacement] = useState('[已脱敏]');
-  const [purgeScope, setPurgeScope] = useState<'ocr' | 'segments' | 'events' | 'all'>('ocr');
+  const [purgeScope, setPurgeScope] = useState<'ocr' | 'segments' | 'events' | 'memories' | 'all'>('ocr');
   const [purgeStart, setPurgeStart] = useState('');
   const [purgeEnd, setPurgeEnd] = useState('');
   const [toast, setToast] = useState('');
@@ -168,7 +168,8 @@ export const PrivacyPage: React.FC = () => {
             <option value="ocr">仅清理原始 OCR 文本快照</option>
             <option value="segments">仅清理记忆时间线摘要</option>
             <option value="events">仅清理应用时长事件</option>
-            <option value="all">清理全部采集记录（保留设置与报告）</option>
+            <option value="memories">仅清理长期记忆库 (L1/L2/L3/画像)</option>
+            <option value="all">清理全部采集记录与记忆（保留设置与报告）</option>
           </select>
           <input
             type="date"

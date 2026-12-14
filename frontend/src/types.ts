@@ -3,6 +3,7 @@ export type NavKey =
   | 'todos'
   | 'reports'
   | 'timeline'
+  | 'memory'
   | 'heatmap'
   | 'apps'
   | 'history'
@@ -252,6 +253,16 @@ export interface AppSettings {
     auto_refresh_sec: number;
     show_seconds: boolean;
   };
+  memory?: {
+    enabled: boolean;
+    auto_sync_interval_sec: number;
+    auto_extract_from_segments: boolean;
+    inject_into_reports: boolean;
+    inject_into_chat: boolean;
+    max_recall_items: number;
+    enabled_sources: string[];
+    markdown_notes_dir: string;
+  };
   category_rules: {
     category: string;
     color: string;
@@ -259,4 +270,147 @@ export interface AppSettings {
     title_keywords: string[];
   }[];
   default_report_output_dir: string;
+}
+
+export type MemoryLayer = 'L1' | 'L2' | 'L3' | 'UserMemory' | 'Skill';
+
+export interface MemoryItem {
+  id: string;
+  layer: MemoryLayer;
+  kind: string;
+  status: 'active' | 'archived' | 'deleted';
+  source: string;
+  project_name: string;
+  title: string;
+  content: string;
+  summary: string;
+  tags: string[];
+  metadata: Record<string, any>;
+  importance: number;
+  evidence_quote: string;
+  date_key: string;
+  source_ref: string;
+  created_at: number;
+  updated_at: number;
+  score?: number;
+  cosine?: number;
+  routes?: string[];
+}
+
+export interface DeepChunkHit {
+  chunk_id: string;
+  memory_id: string;
+  source: string;
+  source_ref: string;
+  project_name: string;
+  chunk_index: number;
+  char_range: [number, number];
+  chunk_text: string;
+  memory_title: string;
+  layer: string;
+  date_key: string;
+  score: number;
+  vector_score: number;
+  lexical_score: number;
+  routes: string[];
+}
+
+export interface DeepLayerStats {
+  chunks: number;
+  vectorized_chunks: number;
+  memories_with_chunks: number;
+  total_chunk_chars: number;
+  model: {
+    provider: string;
+    model: string;
+    dim: number;
+    vocab: number;
+    doc_count: number;
+  };
+}
+
+export interface MemorySourceInfo {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;  path: string;
+  detected: boolean;
+  enabled: boolean;
+  recent_files: number;
+  ingested_count: number;
+}
+
+export interface MemoryBridgeItem {
+  id: string;
+  name: string;
+  mode: 'mcp_json' | 'codex_toml' | 'skill_md' | 'opencode_json';
+  description: string;
+  config_path: string;
+  detected: boolean;
+  connected: boolean;
+}
+
+export interface MemoryBridgesInfo {
+  server_name: string;
+  python_exe: string;
+  http_mcp_url: string;
+  stdio_config_snippet: string;
+  http_config_snippet: string;
+  items: MemoryBridgeItem[];
+}
+
+export interface CodeGraphProjectInfo {
+  cbm_project: string;
+  display_name: string;
+  root_path: string;
+  nodes: number;
+  edges: number;
+  size_bytes: number;
+}
+
+export interface CodeGraphHit {
+  qn: string;
+  symbol: string;
+  label: string;
+  file: string;
+  lines: string;
+  score: number;
+  search_mode: string;
+  project_name: string;
+  cbm_project: string;
+  root_path: string;
+}
+
+export interface CodeGraphStatus {
+  enabled: boolean;
+  available: boolean;
+  binary_path: string;
+  version: string;
+  cache_dir: string;
+  persistence: boolean;
+  global_install_used: boolean;
+  project_roots: Record<string, string>;
+  indexed_projects: CodeGraphProjectInfo[];
+  indexed_count: number;
+}
+
+export interface MemoryOverview {
+  stats: {
+    total: number;
+    today_count: number;
+    by_layer: Record<MemoryLayer, number>;
+    by_source: Record<string, number>;
+    by_kind: Record<string, number>;
+    projects: { name: string; count: number }[];
+  };
+  sync: {
+    running: boolean;
+    last_sync_at: number | null;
+    last_sync_result: any;
+    last_error: string;
+  };
+  sources: MemorySourceInfo[];
+  bridges?: MemoryBridgesInfo;
+  code_graph?: CodeGraphStatus;
+  settings: NonNullable<AppSettings['memory']>;
 }

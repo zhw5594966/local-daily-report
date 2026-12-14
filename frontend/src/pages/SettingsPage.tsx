@@ -58,8 +58,8 @@ export const SettingsPage: React.FC = () => {
       api_key: '',
       model: 'qwen2.5:7b',
       temperature: 0.3,
-      max_tokens: 2048,
-      timeout_sec: 60,
+      max_tokens: 8192,
+      timeout_sec: 120,
     };
     setSettings({
       ...settings,

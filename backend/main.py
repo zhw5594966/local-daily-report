@@ -16,6 +16,7 @@ from backend.api.server import ApiContext, LocalApiServer
 from backend.collectors.pipeline import CollectorService
 from backend.config import DEFAULT_HOST, DEFAULT_PORT, default_db_path, default_frontend_dist
 from backend.db.repository import Repository
+from backend.memory import CodeGraphEngine, MemoryStore, MemorySyncService
 from backend.ocr.client import IndraOcrClient
 from backend.scheduler.runner import ReportScheduler
 
@@ -46,6 +47,9 @@ class AppRuntime:
             segment_summarizer=lambda s, e: summarize_window_slice(self.repo, s, e),
         )
         self.scheduler = ReportScheduler(repo=self.repo, on_notify=on_notify)
+        self.memory_store = MemoryStore(self.repo)
+        self.memory_sync = MemorySyncService(self.repo, self.memory_store)
+        self.code_graph = CodeGraphEngine(self.repo)
         self.api_ctx = ApiContext(
             repo=self.repo,
             collector=self.collector,
@@ -53,6 +57,9 @@ class AppRuntime:
             ocr_client=self.ocr_client,
             frontend_dist=frontend_dist or default_frontend_dist(),
             pick_folder_callback=pick_folder_callback,
+            memory_store=self.memory_store,
+            memory_sync=self.memory_sync,
+            code_graph=self.code_graph,
         )
         self.server = LocalApiServer(self.api_ctx, host=host, port=port)
         self.enable_collector = enable_collector
@@ -69,9 +76,11 @@ class AppRuntime:
             self.collector.start()
         if self.enable_scheduler:
             self.scheduler.start()
+        self.memory_sync.start()
         return self.url
 
     def stop(self) -> None:
+        self.memory_sync.stop()
         self.scheduler.stop()
         self.collector.stop()
         self.server.stop()

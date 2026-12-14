@@ -4,6 +4,7 @@ import {
   CheckSquare,
   FileText,
   Clock,
+  Brain,
   Flame,
   BarChart3,
   History,
@@ -14,6 +15,7 @@ import { apiRequest } from './api/client';
 import type { CollectorStatus, NavKey } from './types';
 import { HomePage } from './pages/HomePage';
 import { TimelinePage } from './pages/TimelinePage';
+import { MemoryPage } from './pages/MemoryPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { HistoryPage } from './pages/HistoryPage';
 import { TodosPage } from './pages/TodosPage';
@@ -27,6 +29,7 @@ const MAIN_NAV: { key: NavKey; label: string; icon: React.ComponentType<{ classN
   { key: 'todos', label: '待办', icon: CheckSquare },
   { key: 'reports', label: '生成报告', icon: FileText },
   { key: 'timeline', label: '记忆时间线', icon: Clock },
+  { key: 'memory', label: '长期记忆', icon: Brain },
   { key: 'heatmap', label: '热力图', icon: Flame },
   { key: 'apps', label: '应用记录', icon: BarChart3 },
   { key: 'history', label: '历史报告', icon: History },
@@ -126,6 +129,7 @@ export default function App() {
           {active === 'timeline' && (
             <TimelinePage initialDate={timelineDate} onOpenSettings={() => setActive('settings')} />
           )}
+          {active === 'memory' && <MemoryPage />}
           {active === 'reports' && <ReportsPage />}
           {active === 'history' && <HistoryPage />}
           {active === 'todos' && <TodosPage />}

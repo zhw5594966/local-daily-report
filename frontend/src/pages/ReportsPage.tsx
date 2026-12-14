@@ -23,6 +23,7 @@ export const ReportsPage: React.FC = () => {
   const [rangeStart, setRangeStart] = useState(`${today}T00:00`);
   const [rangeEnd, setRangeEnd] = useState(`${today}T23:59`);
   const [includeTodos, setIncludeTodos] = useState(true);
+  const [includeMemories, setIncludeMemories] = useState(true);
 
   const [templates, setTemplates] = useState<ReportTemplate[]>([]);
   const [selectedTplId, setSelectedTplId] = useState<number | null>(null);
@@ -130,6 +131,7 @@ export const ReportsPage: React.FC = () => {
           template_id: selectedTemplate?.id || null,
           custom_instruction: instrText,
           include_todos: includeTodos,
+          include_memories: includeMemories,
           stream: true,
         },
         (evt) => {
@@ -337,6 +339,15 @@ export const ReportsPage: React.FC = () => {
                     />
                     附带未完成待办
                   </label>
+                  <label className="ml-2 inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={includeMemories}
+                      onChange={(e) => setIncludeMemories(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    融合长期记忆与 AI 对话轨迹
+                  </label>
                 </div>
               </div>
             </div>
@@ -476,9 +487,15 @@ export const ReportsPage: React.FC = () => {
               </button>
             </div>
           </div>
+          {generating && !generatedMd && (
+            <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-700">
+              模型正在分析今日活动记录并组织内容（思考型模型可能需要 15~45 秒才开始输出正文），请稍候...
+            </div>
+          )}
           <textarea
             value={generatedMd}
             onChange={(e) => setGeneratedMd(e.target.value)}
+            placeholder={generating ? '正在生成报告正文...' : ''}
             rows={14}
             className="w-full rounded-xl border border-slate-200 bg-slate-50/50 p-4 font-mono text-xs leading-6 text-slate-800 outline-none focus:border-emerald-500 focus:bg-white"
           />

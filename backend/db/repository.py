@@ -1334,6 +1334,16 @@ class Repository:
                     counts["daily_digests"] = _del("daily_digests")
                 if scope in ("events", "all"):
                     counts["window_events"] = _del("window_events")
+                if scope in ("memories", "all"):
+                    counts["memories"] = _del("memories")
+                    if start_date and end_date:
+                        conn.execute(
+                            "DELETE FROM memories_fts WHERE memory_id NOT IN (SELECT id FROM memories)"
+                        )
+                    else:
+                        conn.execute("DELETE FROM memories_fts")
+                        conn.execute("DELETE FROM memory_relations")
+                        conn.execute("DELETE FROM memory_source_checkpoints")
                 conn.commit()
             finally:
                 conn.close()

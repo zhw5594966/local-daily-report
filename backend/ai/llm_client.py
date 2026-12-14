@@ -75,7 +75,7 @@ def _build_request(profile: dict[str, Any], messages: list[dict[str, str]], stre
     return urllib.request.Request(url, data=body, headers=headers, method="POST")
 
 
-def chat_completion(profile: dict[str, Any], messages: list[dict[str, str]]) -> str:
+def _chat_completion_once(profile: dict[str, Any], messages: list[dict[str, str]]) -> tuple[str, str | None, bool]:
     req = _build_request(profile, messages, stream=False)
     timeout = max(5, int(profile.get("timeout_sec", 60)))
     try:
@@ -88,18 +88,42 @@ def chat_completion(profile: dict[str, Any], messages: list[dict[str, str]]) -> 
         raise RuntimeError(f"连接模型接口失败: {exc}") from exc
 
     data = json.loads(raw)
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"模型接口返回错误: {data['error']}")
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"模型未返回有效 choices: {raw[:200]}")
-    msg = choices[0].get("message") or {}
-    return str(msg.get("content") or "").strip()
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    content = str(msg.get("content") or "").strip()
+    had_reasoning = bool(msg.get("reasoning_content"))
+    finish_reason = choice.get("finish_reason")
+    return content, finish_reason, had_reasoning
 
 
-def stream_chat_completion(
+def chat_completion(profile: dict[str, Any], messages: list[dict[str, str]]) -> str:
+    content, finish_reason, had_reasoning = _chat_completion_once(profile, messages)
+    if not content and had_reasoning and finish_reason == "length":
+        cur_max = int(profile.get("max_tokens", 2048))
+        if cur_max < 8192:
+            boosted = {
+                **profile,
+                "max_tokens": max(8192, min(16384, cur_max * 4)),
+                "timeout_sec": max(120, int(profile.get("timeout_sec", 60))),
+            }
+            content, finish_reason, had_reasoning = _chat_completion_once(boosted, messages)
+    if not content:
+        if had_reasoning and finish_reason == "length":
+            raise RuntimeError("模型思考过程耗尽了 max_tokens 未输出正文，请在「模型与设置」中调大 max_tokens（建议 8192 及以上）")
+        raise RuntimeError("模型返回了空内容，请检查模型配置或稍后重试")
+    return content
+
+
+def _stream_chat_completion_once(
     profile: dict[str, Any], messages: list[dict[str, str]]
-) -> Generator[str, None, None]:
+) -> tuple[Generator[str, None, None], dict[str, Any]]:
     req = _build_request(profile, messages, stream=True)
-    timeout = max(10, int(profile.get("timeout_sec", 90)))
+    timeout = max(10, int(profile.get("timeout_sec", 120)))
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -108,27 +132,109 @@ def stream_chat_completion(
     except Exception as exc:
         raise RuntimeError(f"连接模型接口失败: {exc}") from exc
 
-    try:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data_str)
-            except Exception:
-                continue
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
-            piece = delta.get("content")
-            if piece:
-                yield str(piece)
-    finally:
-        resp.close()
+    state: dict[str, Any] = {
+        "yielded": False,
+        "had_reasoning": False,
+        "finish_reason": None,
+        "error": None,
+    }
+
+    def _gen() -> Generator[str, None, None]:
+        non_sse_lines: list[str] = []
+        try:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if not line.startswith("data:"):
+                    if not line.startswith(":") and not line.startswith("event:"):
+                        non_sse_lines.append(line)
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except Exception:
+                    continue
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    state["error"] = str(chunk["error"])
+                    break
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if choice.get("finish_reason"):
+                    state["finish_reason"] = choice.get("finish_reason")
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    state["had_reasoning"] = True
+                piece = delta.get("content")
+                if not piece and isinstance(choice.get("message"), dict):
+                    msg = choice["message"]
+                    if msg.get("reasoning_content"):
+                        state["had_reasoning"] = True
+                    piece = msg.get("content")
+                if piece:
+                    state["yielded"] = True
+                    yield str(piece)
+
+            # Handle gateways that return plain JSON even when stream=true
+            if not state["yielded"] and non_sse_lines:
+                raw_json = "\n".join(non_sse_lines)
+                try:
+                    data = json.loads(raw_json)
+                    if isinstance(data, dict) and data.get("error"):
+                        state["error"] = str(data["error"])
+                    else:
+                        choices = (data.get("choices") or []) if isinstance(data, dict) else []
+                        if choices:
+                            choice = choices[0]
+                            state["finish_reason"] = choice.get("finish_reason")
+                            msg = choice.get("message") or {}
+                            if msg.get("reasoning_content"):
+                                state["had_reasoning"] = True
+                            piece = msg.get("content")
+                            if piece:
+                                state["yielded"] = True
+                                yield str(piece)
+                except Exception:
+                    pass
+        finally:
+            resp.close()
+
+    return _gen(), state
+
+
+def stream_chat_completion(
+    profile: dict[str, Any], messages: list[dict[str, str]]
+) -> Generator[str, None, None]:
+    gen, state = _stream_chat_completion_once(profile, messages)
+    for piece in gen:
+        yield piece
+
+    if state["error"]:
+        raise RuntimeError(f"模型流式接口返回错误: {state['error']}")
+
+    if not state["yielded"] and state["had_reasoning"] and state["finish_reason"] == "length":
+        cur_max = int(profile.get("max_tokens", 2048))
+        if cur_max < 8192:
+            boosted = {
+                **profile,
+                "max_tokens": max(8192, min(16384, cur_max * 4)),
+                "timeout_sec": max(120, int(profile.get("timeout_sec", 60))),
+            }
+            gen2, state2 = _stream_chat_completion_once(boosted, messages)
+            for piece in gen2:
+                yield piece
+            state = state2
+            if state["error"]:
+                raise RuntimeError(f"模型流式接口返回错误: {state['error']}")
+
+    if not state["yielded"]:
+        if state["had_reasoning"] and state["finish_reason"] == "length":
+            raise RuntimeError("模型思考过程耗尽了 max_tokens 未输出正文，请在「模型与设置」中调大 max_tokens（建议 8192 及以上）")
+        raise RuntimeError("模型流式返回了空内容，请检查模型配置或稍后重试")
 
 
 def test_connection(profile: dict[str, Any]) -> dict[str, Any]:
@@ -137,7 +243,7 @@ def test_connection(profile: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
     try:
         reply = chat_completion(
-            {**profile, "max_tokens": 32, "temperature": 0.0, "timeout_sec": 20},
+            {**profile, "max_tokens": 256, "temperature": 0.0, "timeout_sec": 30},
             [{"role": "user", "content": "请回复 OK"}],
         )
         return {

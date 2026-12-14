@@ -31,6 +31,20 @@ from backend.ai.summarizer import (
 )
 from backend.config import APP_SLUG, default_frontend_dist, project_root
 from backend.db.repository import Repository
+from backend.memory import (
+    CodeGraphEngine,
+    MemoryStore,
+    MemorySyncService,
+    connect_agent_bridge,
+    detect_local_sources,
+    disconnect_agent_bridge,
+    import_legacy_memmy_db,
+    ingest_external_turn,
+    list_agent_bridges,
+    run_full_evolution_cycle,
+    sync_l3_and_adr,
+)
+from backend.memory.mcp_server import handle_mcp_request
 
 
 def set_windows_autostart(enabled: bool) -> dict[str, Any]:
@@ -117,6 +131,9 @@ class ApiContext:
         ocr_client,
         frontend_dist: Path | None = None,
         pick_folder_callback: Callable[[str], str] | None = None,
+        memory_store: MemoryStore | None = None,
+        memory_sync: MemorySyncService | None = None,
+        code_graph: CodeGraphEngine | None = None,
     ):
         self.repo = repo
         self.collector = collector
@@ -124,6 +141,9 @@ class ApiContext:
         self.ocr_client = ocr_client
         self.frontend_dist = frontend_dist or default_frontend_dist()
         self.pick_folder_callback = pick_folder_callback
+        self.memory_store = memory_store or MemoryStore(repo)
+        self.memory_sync = memory_sync or MemorySyncService(repo, self.memory_store)
+        self.code_graph = code_graph or CodeGraphEngine(repo)
 
 
 class LocalApiServer:
@@ -142,7 +162,7 @@ class LocalApiServer:
             try:
                 httpd = _make_http_server(self.host, cand, self.ctx)
                 self._httpd = httpd
-                chosen_port = cand
+                chosen_port = int(httpd.server_address[1])
                 break
             except OSError:
                 continue
@@ -477,6 +497,7 @@ def _make_http_server(host: str, port: int, ctx: ApiContext) -> ThreadingHTTPSer
                 template_id = body.get("template_id")
                 custom_instruction = str(body.get("custom_instruction", ""))
                 include_todos = bool(body.get("include_todos", True))
+                include_memories = bool(body.get("include_memories", True))
                 want_stream = bool(body.get("stream", True))
 
                 if not want_stream:
@@ -484,6 +505,7 @@ def _make_http_server(host: str, port: int, ctx: ApiContext) -> ThreadingHTTPSer
                         repo, report_type, range_start, range_end,
                         int(template_id) if template_id else None,
                         custom_instruction, include_todos, "manual",
+                        include_memories=include_memories,
                     )
                     self._send_json(200, rep)
                     return
@@ -494,6 +516,7 @@ def _make_http_server(host: str, port: int, ctx: ApiContext) -> ThreadingHTTPSer
                         repo, report_type, range_start, range_end,
                         int(template_id) if template_id else None,
                         custom_instruction, include_todos, "manual",
+                        include_memories=include_memories,
                     ):
                         self._sse_send(evt)
                 except Exception as exc:
@@ -613,6 +636,382 @@ def _make_http_server(host: str, port: int, ctx: ApiContext) -> ThreadingHTTPSer
                 top_n = int(qs.get("top", "20"))
                 self._send_json(200, repo.get_apps_analytics(start_d, end_d, top_n=top_n))
                 return
+
+            # ---- Layered Long-Term Memory (Dual-Core: Code Graph + Cross-Agent Decision Memory) ----
+            if method == "POST" and path == "/api/mcp":
+                body = self._read_json()
+                resp = handle_mcp_request(repo, ctx.memory_store, body, code_graph=ctx.code_graph)
+                if resp is None:
+                    self._send_json(204, {})
+                else:
+                    self._send_json(200, resp)
+                return
+            if method == "GET" and path == "/api/memory/overview":
+                self._send_json(
+                    200,
+                    {
+                        "stats": ctx.memory_store.get_stats(),
+                        "sync": ctx.memory_sync.get_status(),
+                        "sources": detect_local_sources(repo, ctx.memory_store),
+                        "bridges": list_agent_bridges(repo),
+                        "code_graph": ctx.code_graph.get_status(),
+                        "settings": repo.get_setting("memory", {}),
+                    },
+                )
+                return
+            if method == "GET" and path == "/api/memory/code-graph/status":
+                self._send_json(200, ctx.code_graph.get_status(force_refresh=True))
+                return
+            if method == "POST" and path == "/api/memory/code-graph/index":
+                body = self._read_json()
+                repo_path = str(body.get("repo_path") or "").strip()
+                if not repo_path:
+                    raise ValueError("repo_path 不能为空")
+                res = ctx.code_graph.index_repository(
+                    repo_path,
+                    mode=str(body.get("mode") or ""),
+                    project_name=str(body.get("project_name") or ""),
+                )
+                if res.get("ok") and bool(body.get("sync_adr", True)):
+                    res["adr_sync"] = sync_l3_and_adr(
+                        repo,
+                        ctx.memory_store,
+                        project_name=res["project_name"],
+                        cwd=res["repo_path"],
+                        code_graph=ctx.code_graph,
+                        direction="bidirectional",
+                    )
+                res["status_info"] = ctx.code_graph.get_status(force_refresh=True)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if method == "GET" and path == "/api/memory/code-graph/adr":
+                res = ctx.code_graph.get_adr(
+                    project_name=qs.get("project", ""),
+                    cwd=qs.get("cwd", ""),
+                )
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/memory/code-graph/adr":
+                body = self._read_json()
+                updates = body.get("section_updates")
+                if not isinstance(updates, dict) or not updates:
+                    raise ValueError("section_updates 必须为非空对象")
+                res = ctx.code_graph.set_adr_sections(
+                    updates,
+                    project_name=str(body.get("project_name") or ""),
+                    cwd=str(body.get("cwd") or ""),
+                )
+                if res.get("ok"):
+                    res["l3_sync"] = sync_l3_and_adr(
+                        repo,
+                        ctx.memory_store,
+                        project_name=res["project_name"],
+                        cwd=str(body.get("cwd") or ""),
+                        code_graph=ctx.code_graph,
+                        direction="adr_to_l3",
+                    )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if method == "POST" and path == "/api/memory/code-graph/sync-adr":
+                body = self._read_json()
+                res = sync_l3_and_adr(
+                    repo,
+                    ctx.memory_store,
+                    project_name=str(body.get("project_name") or ""),
+                    cwd=str(body.get("cwd") or ""),
+                    code_graph=ctx.code_graph,
+                    direction=str(body.get("direction") or "bidirectional"),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if method == "POST" and path == "/api/memory/code-graph/trace":
+                body = self._read_json()
+                res = ctx.code_graph.trace_path(
+                    str(body.get("function_name") or ""),
+                    project_name=str(body.get("project_name") or ""),
+                    cwd=str(body.get("cwd") or ""),
+                    direction=str(body.get("direction") or "both"),
+                    depth=int(body.get("depth") or 3),
+                    mode=str(body.get("mode") or "calls"),
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if method == "GET" and path == "/api/memory/bridges":
+                self._send_json(200, list_agent_bridges(repo))
+                return
+            if method == "POST" and path == "/api/memory/bridges/connect":
+                body = self._read_json()
+                target_id = str(body.get("target_id") or "all")
+                self._send_json(200, connect_agent_bridge(target_id, repo=repo))
+                return
+            if method == "POST" and path == "/api/memory/bridges/disconnect":
+                body = self._read_json()
+                target_id = str(body.get("target_id") or "")
+                self._send_json(200, disconnect_agent_bridge(target_id, repo=repo))
+                return
+            if method == "GET" and path == "/api/memory/project-context":
+                proj = qs.get("project", "")
+                cwd = qs.get("cwd", "")
+                limit_traces = int(qs.get("limit", "8"))
+                include_cg = qs.get("include_code_graph", "1") != "0"
+                proj_ctx = ctx.memory_store.get_project_context(proj, limit_traces=limit_traces)
+                if include_cg and ctx.code_graph.is_available():
+                    proj_ctx["code_graph"] = ctx.code_graph.get_project_brief(project_name=proj, cwd=cwd)
+                else:
+                    proj_ctx["code_graph"] = {"available": False, "indexed": False}
+                self._send_json(200, proj_ctx)
+                return
+            if method == "POST" and path == "/api/memory/purge-desktop":
+                deleted = ctx.memory_store.delete_by_source("desktop_ocr")
+                self._send_json(200, {"ok": True, "deleted": deleted, "stats": ctx.memory_store.get_stats()})
+                return
+            if method == "GET" and path == "/api/memory/sources":
+                self._send_json(200, {"items": detect_local_sources(repo, ctx.memory_store)})
+                return
+            if method == "POST" and path == "/api/memory/sync-sources":
+                body = self._read_json()
+                raw_sources = body.get("sources")
+                source_ids = [str(s) for s in raw_sources] if isinstance(raw_sources, list) else None
+                res = ctx.memory_sync.sync_now(source_ids=source_ids, force=bool(body.get("force", False)))
+                res["stats"] = ctx.memory_store.get_stats()
+                res["sources_info"] = detect_local_sources(repo, ctx.memory_store)
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/memory/evolve":
+                body = self._read_json()
+                res = run_full_evolution_cycle(
+                    repo,
+                    ctx.memory_store,
+                    scan_sources=bool(body.get("scan_sources", True)),
+                    date_key=str(body.get("date") or "") or None,
+                    include_desktop_observations=False,
+                )
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/memory/recall":
+                body = self._read_json()
+                layers = body.get("layers") if isinstance(body.get("layers"), list) else None
+                sources = body.get("sources") if isinstance(body.get("sources"), list) else None
+                q_str = str(body.get("query") or "")
+                proj_str = str(body.get("project_name") or "")
+                cwd_str = str(body.get("cwd") or "")
+                items = ctx.memory_store.recall(
+                    q_str,
+                    layers=[str(x) for x in layers] if layers else None,
+                    sources=[str(x) for x in sources] if sources else None,
+                    project_name=proj_str,
+                    start_date=str(body.get("start_date") or ""),
+                    end_date=str(body.get("end_date") or ""),
+                    limit=int(body.get("limit") or 10),
+                )
+                code_hits: list[dict[str, Any]] = []
+                cg_info: dict[str, Any] = {"available": False, "projects_searched": []}
+                if bool(body.get("include_code_graph", True)) and q_str.strip() and ctx.code_graph.is_available():
+                    cg_res = ctx.code_graph.search_graph(
+                        q_str,
+                        project_name=proj_str,
+                        cwd=cwd_str,
+                        limit=int(body.get("code_limit") or 6),
+                    )
+                    code_hits = cg_res.get("items") or []
+                    cg_info = {
+                        "available": bool(cg_res.get("available")),
+                        "projects_searched": cg_res.get("projects_searched") or [],
+                    }
+                self._send_json(
+                    200,
+                    {
+                        "items": items,
+                        "count": len(items),
+                        "code_hits": code_hits,
+                        "code_count": len(code_hits),
+                        "code_graph": cg_info,
+                    },
+                )
+                return
+            if method == "POST" and path == "/api/memory/ingest":
+                body = self._read_json()
+                res = ingest_external_turn(repo, ctx.memory_store, body)
+                self._send_json(201 if res.get("created") else 200, res)
+                return
+
+            # ---------------------------------------------------- deep retrieval
+            if method == "GET" and path == "/api/memory/deep-stats":
+                from backend.memory.deep_retrieve import DeepRetriever
+
+                try:
+                    self._send_json(200, DeepRetriever(repo).stats())
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(500, {"error": f"读取深度层统计失败：{exc}"})
+                return
+
+            if method == "POST" and path == "/api/memory/deep-search":
+                from backend.memory.deep_retrieve import DeepRetriever
+
+                body = self._read_json()
+                q_str = str(body.get("query") or "").strip()
+                if not q_str:
+                    self._send_json(400, {"error": "query 不能为空"})
+                    return
+                memory_ids = body.get("memory_ids") if isinstance(body.get("memory_ids"), list) else None
+                try:
+                    dr = DeepRetriever(repo)
+                    hits = dr.deep_search(
+                        q_str,
+                        memory_ids=[str(x) for x in memory_ids] if memory_ids else None,
+                        project_name=str(body.get("project_name") or ""),
+                        limit=max(1, min(30, int(body.get("limit") or 8))),
+                        min_score=float(body.get("min_score") or 0.05),
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(500, {"error": f"深度检索失败：{exc}"})
+                    return
+                self._send_json(200, {"hits": hits, "count": len(hits), "query": q_str})
+                return
+
+            if method == "GET" and path == "/api/memory/full-text":
+                from backend.memory.deep_retrieve import DeepRetriever
+
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                memory_id = str((qs.get("memory_id") or [""])[0]).strip()
+                if not memory_id:
+                    self._send_json(400, {"error": "memory_id 不能为空"})
+                    return
+                try:
+                    text = DeepRetriever(repo).get_full_text(memory_id)
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(500, {"error": f"读取完整原文失败：{exc}"})
+                    return
+                if not text:
+                    self._send_json(
+                        200,
+                        {
+                            "memory_id": memory_id,
+                            "full_text": "",
+                            "length": 0,
+                            "note": "该记忆没有原文切片层（可能未回填，或原始会话已删除）",
+                        },
+                    )
+                    return
+                self._send_json(
+                    200, {"memory_id": memory_id, "full_text": text, "length": len(text)}
+                )
+                return
+
+            if method == "POST" and path == "/api/memory/deep-backfill":
+                from backend.memory.deep_retrieve import DeepRetriever
+                from backend.memory.deep_source import recover_full_text
+
+                body = self._read_json()
+                limit = max(0, int(body.get("limit") or 0))
+                dr = DeepRetriever(repo)
+                conn = repo._connect()
+                try:
+                    sql = (
+                        "SELECT * FROM memories WHERE status='active' AND source_ref != '' "
+                        "ORDER BY updated_at DESC"
+                    )
+                    if limit > 0:
+                        sql += f" LIMIT {limit}"
+                    rows = conn.execute(sql).fetchall()
+                finally:
+                    conn.close()
+                ok = 0
+                skipped = 0
+                for r in rows:
+                    mem = dict(r)
+                    try:
+                        full = recover_full_text(
+                            mem.get("source", ""), mem.get("source_ref", ""), repo
+                        )
+                    except Exception:
+                        full = ""
+                    if not full or len(full) < 40:
+                        skipped += 1
+                        continue
+                    try:
+                        if dr.ingest_memory(mem, full) > 0:
+                            ok += 1
+                    except Exception:
+                        skipped += 1
+                try:
+                    vec_info = dr.build_vectors(refit=bool(body.get("refit")) or not dr.embedder.fitted)
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._send_json(500, {"error": f"向量化失败：{exc}"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "memories_scanned": len(rows),
+                        "memories_chunked": ok,
+                        "skipped": skipped,
+                        "vectors": vec_info,
+                        "stats": dr.stats(),
+                    },
+                )
+                return
+            if method == "POST" and path == "/api/memory/import-legacy-memmy":
+                body = self._read_json()
+                res = import_legacy_memmy_db(
+                    repo,
+                    ctx.memory_store,
+                    sqlite_path=str(body.get("sqlite_path") or "") or None,
+                    limit=int(body.get("limit") or 800),
+                )
+                self._send_json(200, res)
+                return
+            if method == "GET" and path == "/api/memory/items":
+                res = ctx.memory_store.list_memories(
+                    layer=qs.get("layer", ""),
+                    kind=qs.get("kind", ""),
+                    source=qs.get("source", ""),
+                    project_name=qs.get("project", ""),
+                    status=qs.get("status", "active"),
+                    query=qs.get("q", ""),
+                    start_date=qs.get("start_date", ""),
+                    end_date=qs.get("end_date", ""),
+                    limit=int(qs.get("limit") or 80),
+                    offset=int(qs.get("offset") or 0),
+                )
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/memory/items":
+                body = self._read_json()
+                item, created = ctx.memory_store.upsert_memory(
+                    layer=str(body.get("layer") or "L1"),
+                    kind=str(body.get("kind") or "manual_note"),
+                    source=str(body.get("source") or "manual"),
+                    project_name=str(body.get("project_name") or ""),
+                    title=str(body.get("title") or ""),
+                    content=str(body.get("content") or ""),
+                    summary=str(body.get("summary") or ""),
+                    tags=body.get("tags") if isinstance(body.get("tags"), list) else [],
+                    importance=float(body.get("importance", 0.7)),
+                    evidence_quote=str(body.get("evidence_quote") or ""),
+                    date_key=str(body.get("date_key") or "") or None,
+                )
+                self._send_json(201 if created else 200, {"ok": True, "created": created, "item": item})
+                return
+            m_mem = re.fullmatch(r"/api/memory/items/([A-Za-z0-9_-]+)", path)
+            if m_mem:
+                mid = m_mem.group(1)
+                if method == "GET":
+                    item = ctx.memory_store.get_memory(mid)
+                    if not item:
+                        self._send_json(404, {"error": "记忆不存在"})
+                        return
+                    self._send_json(200, item)
+                    return
+                if method == "PATCH":
+                    updated = ctx.memory_store.update_memory(mid, self._read_json())
+                    if not updated:
+                        self._send_json(404, {"error": "记忆不存在"})
+                        return
+                    self._send_json(200, updated)
+                    return
+                if method == "DELETE":
+                    self._send_json(200, {"ok": ctx.memory_store.delete_memory(mid)})
+                    return
 
             # ---- Privacy ----
             if method == "GET" and path == "/api/privacy/rules":

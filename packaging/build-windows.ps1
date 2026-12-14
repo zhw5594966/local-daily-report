@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$InnoCompiler,
     [Parameter(Mandatory)][string]$OcrModelLicense,
     [Parameter(Mandatory)][string]$QtLicenseDir,
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent

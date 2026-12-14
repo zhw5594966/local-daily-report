@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -28,8 +29,7 @@ class IndraOcrClient:
     """Manages a single warm indra-ocr subprocess with auto-restart."""
 
     def __init__(self, python_exe: str, model_dir: str):
-        self.python_exe = python_exe
-        self.model_dir = model_dir
+        self.python_exe, self.model_dir = self._resolve_paths(python_exe, model_dir)
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._req_id = 0
@@ -37,9 +37,20 @@ class IndraOcrClient:
         self._last_error: str = ""
         self._consecutive_failures = 0
         self._next_retry_ts = 0.0
-        self._worker_script = str(Path(__file__).resolve().parent / "indra_worker.py")
+        worker_dir = Path(__file__).resolve().parent
+        if getattr(sys, "frozen", False):
+            worker_dir = worker_dir.parents[1] / "ocr"
+        self._worker_script = str(worker_dir / "indra_worker.py")
+
+    @staticmethod
+    def _resolve_paths(python_exe: str, model_dir: str) -> tuple[str, str]:
+        if getattr(sys, "frozen", False):
+            root = Path(__file__).resolve().parents[2] / "ocr"
+            return str(root / "runtime" / "python.exe"), str(root / "models")
+        return python_exe, model_dir
 
     def configure(self, python_exe: str, model_dir: str) -> None:
+        python_exe, model_dir = self._resolve_paths(python_exe, model_dir)
         with self._lock:
             changed = (python_exe != self.python_exe) or (model_dir != self.model_dir)
             self.python_exe = python_exe
@@ -59,7 +70,7 @@ class IndraOcrClient:
             "model_dir": str(model_path),
             "model_dir_exists": model_path.is_dir(),
             "missing_models": missing_models,
-            "ready": py_path.is_file() and model_path.is_dir() and not missing_models,
+            "ready": py_path.is_file() and Path(self._worker_script).is_file() and not missing_models,
             "worker_running": self._proc is not None and self._proc.poll() is None,
             "load_ms": self._load_ms,
             "last_error": self._last_error,

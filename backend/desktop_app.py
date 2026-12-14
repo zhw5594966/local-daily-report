@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.wintypes
 import datetime as dt
+import hashlib
 import os
 import sys
 import threading
@@ -14,7 +16,7 @@ from pathlib import Path
 from backend.ai.report_generator import export_report_to_dir, generate_report_sync
 from backend.api.server import set_windows_autostart
 from backend.collectors.win32_tracker import enable_dpi_awareness
-from backend.config import APP_NAME, APP_SLUG, DEFAULT_PORT
+from backend.config import APP_NAME, APP_SLUG, DEFAULT_PORT, default_data_dir
 from backend.main import AppRuntime
 
 
@@ -28,7 +30,11 @@ def _acquire_single_instance_mutex():
     if os.name != "nt":
         return None, True
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, f"Global\\{APP_SLUG}_Mutex")
+    data_dir = os.path.normcase(str(default_data_dir().resolve()))
+    data_key = hashlib.sha256(data_dir.encode("utf-8")).hexdigest()[:16]
+    kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    handle = kernel32.CreateMutexW(None, False, f"Local\\{APP_SLUG}_{data_key}")
     ERROR_ALREADY_EXISTS = 183
     if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         return handle, False

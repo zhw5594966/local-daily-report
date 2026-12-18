@@ -56,6 +56,52 @@ class TestMemoryIntegration(unittest.TestCase):
         self.assertIn("[REDACTED:openai_api_key]", cleaned)
         self.assertIn("[REDACTED:secret]", cleaned)
 
+    def test_secret_redactor_preserves_paths_and_urls_while_redacting_base64(self) -> None:
+        preserved_samples = [
+            "D:/Work/RepoName/data/scenes/year2026/december/acceptance/build.ma",
+            "/Game/Environment/Env/Forest/Tree/DemoPC/sm_forest_tree_03_pc_og",
+            "/Game/Environment/Env/Forest/Tree/DemoPC/SMForestTree03",
+            "/Script/Engine.StaticMesh'/Game/Environment/Env/Forest/Tree/DemoPC/SMForestTree03.SMForestTree03'",
+            "模型路径：`D:/Work/RepoName/data/scenes/year2026/december/acceptance/build.ma`",
+            "D:/Work/my-project/VeryLongUnrealAssetPackageNameVersion20261214.uasset",
+            r"E:\Work\UnrealProjects\MyGame2026\VeryLongAssetFileNamePackageVersion2026121401.uasset",
+            "D:/Projects/C++/UnrealEngine/Source/Runtime/Engine/Private/Actor2026.cpp",
+            "D:/Work/RepoName/Content/Environment/Region01/SubRegion02/Forest/Trees/Conifer/DemoPC/Assets/Meshes/LOD0/SMForestTree03.uasset",
+            "Work/RepoName/data/scenes/year2026/december/acceptance/build.ma",
+            "https://cdn.example.com/assets/year2026/december/environment/forest/Tree03.uasset",
+            "file:///D:/Work/RepoName/data/scenes/year2026/december/acceptance/build.ma",
+        ]
+        for sample in preserved_samples:
+            with self.subTest(preserved=sample):
+                self.assertEqual(redact_secrets(sample), sample)
+
+        secret_samples = [
+            "AbCdEf1234567890+/GhIjKlMnOpQrStUvWxYz123456==",
+            "/aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6c=",
+            "/aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD7eF8",
+            "xK9mP2qR7vW4zA8b/cD3eF6gH1jK5nM0/pQ2rS8tU4vW9xY1",
+        ]
+        for secret in secret_samples:
+            with self.subTest(secret=secret):
+                cleaned = redact_secrets(f"token: {secret}")
+                self.assertNotIn(secret, cleaned)
+                self.assertIn("[REDACTED:base64_secret]", cleaned)
+
+        # Base64 secret in URL query parameter must still be redacted.
+        url_with_sig = "https://api.example.com/v1/export?sig=aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD7eF8"
+        cleaned_url = redact_secrets(url_with_sig)
+        self.assertIn("https://api.example.com/v1/export?sig=[REDACTED:base64_secret]", cleaned_url)
+
+        # Path followed by a space and a base64 secret: preserve path, redact secret.
+        mixed = (
+            "D:/Work/RepoName/data/scenes/year2026/december/acceptance/build.ma "
+            "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD7eF8"
+        )
+        cleaned_mixed = redact_secrets(mixed)
+        self.assertIn("D:/Work/RepoName/data/scenes/year2026/december/acceptance/build.ma", cleaned_mixed)
+        self.assertIn("[REDACTED:base64_secret]", cleaned_mixed)
+        self.assertNotIn("aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3wX4yZ5aB6cD7eF8", cleaned_mixed)
+
     def test_user_memory_classifier(self) -> None:
         self.assertIn("User Preference", classify_user_memory("以后写日报请尽量客观简洁，先给结论再列细节"))
         self.assertIn("User Fact", classify_user_memory("我的岗位是客户端技术美术，目前在负责UE5角色管线"))
